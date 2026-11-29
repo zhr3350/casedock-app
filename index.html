@@ -101,6 +101,9 @@
   }
   .field:focus { border-color: var(--accent); }
   textarea.field { resize: vertical; min-height: 2.9rem; }
+  /* 用 CSS 遮罩代替 type="password"：避免 Chrome 在 macOS 上开启“安全键盘输入”，
+     否则系统会屏蔽 Ring / Moor 等第三方全局快捷键 */
+  .field-mask { -webkit-text-security: disc; }
 
   .side-label { font-size: 11px; color: var(--sub); letter-spacing: .01em; }
 
@@ -164,10 +167,10 @@
        x-text="lockMode === 'setup'
          ? '首次在此浏览器打开，请设置一个口令；以后每次打开都需要输入。'
          : '本页包含案件信息，请输入此前设置的口令。'"></p>
-    <input type="password" class="field mt-4" autofocus
+    <input type="text" class="field field-mask mt-4" autofocus autocomplete="off" spellcheck="false"
            :placeholder="lockMode === 'setup' ? '口令（至少 4 位）' : '口令'"
            x-model="lockInput" @keydown.enter="submitLock()">
-    <input type="password" class="field mt-2" placeholder="再输入一次" x-show="lockMode === 'setup'"
+    <input type="text" class="field field-mask mt-2" placeholder="再输入一次" autocomplete="off" spellcheck="false" x-show="lockMode === 'setup'"
            x-model="lockInput2" @keydown.enter="submitLock()">
     <p class="mt-2 text-[11px]" style="color: #b13a3a" x-show="lockError" x-text="lockError"></p>
     <button type="button" class="btn btn-primary mt-4 w-full" :disabled="lockBusy" @click="submitLock()"
