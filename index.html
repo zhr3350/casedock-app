@@ -2092,6 +2092,58 @@ const CloudStore = {
     try { localStorage.setItem(CLOUD_SETTINGS_KEY, JSON.stringify(this.settings)); } catch (err) {}
   },
 
+  taskKey(task) {
+    return String((task && task.name) || "").trim().replace(/\s+/g, " ").toLowerCase();
+  },
+
+  // 同一个案件可能被不同客户端各自生成了 uid，导致云端同时存在多条；
+  // 同步时按名称合并，保留最新副本并给被删副本打墓碑，避免反复出现重复条目。
+  dedupeDuplicateTasks() {
+    if (!Array.isArray(this.db.deleted)) this.db.deleted = [];
+    const groups = new Map();
+    (this.db.tasks || []).forEach((task) => {
+      const key = this.taskKey(task);
+      if (!key) return;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(task);
+    });
+    const fillFields = ["folder_path", "stat_dev", "stat_ino", "folder_created", "due_date", "tech_title",
+      "pinned_note", "case_type", "contact_person", "contact_info", "last_action_date", "new_path", "new_name",
+      "sync_status", "sync_detected_at", "ignored_path", "retired_at"];
+    const isEmpty = (value) => value === undefined || value === null || value === "" || (Array.isArray(value) && !value.length);
+    const droppedUid = new Map();
+    const droppedId = new Map();
+    groups.forEach((list) => {
+      if (list.length < 2) return;
+      list.sort((a, b) => (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0)
+        || (b.folder_path ? 1 : 0) - (a.folder_path ? 1 : 0)
+        || (Number(b.id) || 0) - (Number(a.id) || 0));
+      const winner = list[0];
+      list.slice(1).forEach((loser) => {
+        fillFields.forEach((field) => {
+          if (isEmpty(winner[field]) && !isEmpty(loser[field])) {
+            winner[field] = Array.isArray(loser[field]) ? loser[field].slice() : loser[field];
+          }
+        });
+        ["snapshot", "aux_folders"].forEach((field) => {
+          if ((!Array.isArray(winner[field]) || !winner[field].length) && Array.isArray(loser[field]) && loser[field].length) {
+            winner[field] = loser[field].slice();
+          }
+        });
+        if (winner.is_retired && !loser.is_retired) winner.is_retired = 0;
+        droppedUid.set(String(loser.uid), String(winner.uid));
+        droppedId.set(Number(loser.id), Number(winner.id));
+        this.tombstone(loser.uid, "task");
+      });
+    });
+    if (!droppedUid.size) return;
+    this.db.tasks = this.db.tasks.filter((task) => !droppedUid.has(String(task.uid)));
+    (this.db.logs || []).forEach((log) => {
+      if (log.task_uid && droppedUid.has(String(log.task_uid))) log.task_uid = droppedUid.get(String(log.task_uid));
+      if (log.task_id && droppedId.has(Number(log.task_id))) log.task_id = droppedId.get(Number(log.task_id));
+    });
+  },
+
   normalize() {
     const taskIds = new Set();
     let maxTask = Math.max(0, Number(this.db.seq_task || 1) - 1);
@@ -2124,6 +2176,7 @@ const CloudStore = {
       if (task.order_index === undefined || task.order_index === null) task.order_index = 0;
       if (task.remind_interval_days === undefined || task.remind_interval_days === null) task.remind_interval_days = 0;
     });
+    this.dedupeDuplicateTasks();
     this.db.seq_task = Math.max(Number(this.db.seq_task) || 1, maxTask + 1);
 
     const uidToId = new Map((this.db.tasks || []).map((task) => [task.uid, task.id]));
@@ -3294,10 +3347,11 @@ function taskApp() {
 
     get summary() {
       if (this.loading) return "正在读取本地任务数据…";
-      if (!this.tasks.length) return "关联文件夹即可创建任务，最早添加的排在最上方";
-      const pending = this.tasks.filter((t) => t.sync_status === "pending").length;
-      const lost = this.tasks.filter((t) => t.sync_status === "lost").length;
-      let text = `${this.tasks.length} 个任务 · ${this.tasks.filter((t) => !t.done).length} 个进行中 · 按添加顺序（FIFO）排列`;
+      const unique = this.uniqueTasks;
+      if (!unique.length) return "关联文件夹即可创建任务，最早添加的排在最上方";
+      const pending = unique.filter((t) => t.sync_status === "pending").length;
+      const lost = unique.filter((t) => t.sync_status === "lost").length;
+      let text = `${unique.length} 个任务 · ${unique.filter((t) => !t.done).length} 个进行中 · 按添加顺序（FIFO）排列`;
       if (pending) text += ` · ${pending} 项待确认`;
       if (lost) text += ` · ${lost} 项失联`;
       return text;
@@ -3305,6 +3359,21 @@ function taskApp() {
 
     get selected() {
       return this.tasks.find((t) => t.id === this.selectedId) || null;
+    },
+
+    // 桌面端与旧缓存里可能残留同名重复任务，展示前按名称收敛，保留最新副本
+    dedupeList(list) {
+      const map = new Map();
+      (list || []).forEach((task) => {
+        const key = String((task && task.name) || "").trim().replace(/\s+/g, " ").toLowerCase() || ("id:" + (task && task.id));
+        const previous = map.get(key);
+        if (!previous || (Number(task.updated_at) || 0) > (Number(previous.updated_at) || 0)) map.set(key, task);
+      });
+      return [...map.values()];
+    },
+
+    get uniqueTasks() {
+      return this.dedupeList(this.tasks);
     },
 
     /* ---------------- 提醒与过滤 ---------------- */
@@ -3376,7 +3445,7 @@ function taskApp() {
     get visibleTasks() {
       const keyword = this.keyword.trim().toLowerCase();
       const mode = this.activeGroupKey;
-      const filtered = this.tasks.filter((task) => {
+      const filtered = this.uniqueTasks.filter((task) => {
         if (mode !== "all" && this.taskGroupKey(task) !== mode) return false;
         if (this.filterMode === "urgent" && !this.isUrgent(task)) return false;
         if (this.filterMode === "mine" && this.waitingReply(task) && !this.keptForFollowup(task)) {
@@ -3441,7 +3510,8 @@ function taskApp() {
 
     get groupTabs() {
       const counts = { reply: 0, new: 0, invalid: 0, other: 0 };
-      for (const task of this.tasks) counts[this.taskGroupKey(task)] += 1;
+      const unique = this.uniqueTasks;
+      for (const task of unique) counts[this.taskGroupKey(task)] += 1;
       const defs = [
         { key: "all", label: "全部" },
         { key: "reply", label: "答审" },
@@ -3452,7 +3522,7 @@ function taskApp() {
       const present = defs.slice(1).filter((item) => counts[item.key] > 0);
       if (present.length <= 1) return [];
       return [
-        { ...defs[0], count: this.tasks.length },
+        { ...defs[0], count: unique.length },
         ...present.map((item) => ({ ...item, count: counts[item.key] })),
       ];
     },
@@ -3509,16 +3579,17 @@ function taskApp() {
     },
 
     get deadlineSoon() {
-      return this.tasks
+      return this.uniqueTasks
         .map((task) => ({ task, days: this.dayDiff(task.due_date) }))
         .filter((item) => item.days !== null && item.days <= 7)
         .sort((a, b) => a.days - b.days);
     },
 
     get archiveVisible() {
+      const unique = this.dedupeList(this.archiveTasks);
       const keyword = this.archiveKeyword.trim().toLowerCase();
-      if (!keyword) return this.archiveTasks;
-      return this.archiveTasks.filter((task) => {
+      if (!keyword) return unique;
+      return unique.filter((task) => {
         const haystack = [
           task.name,
           task.folder_path,
